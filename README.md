@@ -1,6 +1,6 @@
 # Autoclicker
 
-A Windows autoclicker that activates while you hold the left mouse button. No hotkeys, no complicated setup - just hold and click.
+Um autoclicker para Windows que ativa enquanto voce segura o botao esquerdo do mouse. Sem hotkeys, sem configuracao complicada - so segurar e clicar.
 
 ## Download
 
@@ -8,27 +8,27 @@ A Windows autoclicker that activates while you hold the left mouse button. No ho
 
 Clique no link acima e baixe o `autoclicker.exe`. Execute diretamente, nao precisa instalar nada.
 
-## Features
+## Funcionalidades
 
-- Hold left mouse button to auto-click
-- Adjustable CPS (clicks per second) from 1 to 100
-- Detects physical clicks only, ignores its own simulated clicks
-- Minimal, clean interface
+- Segure o botao esquerdo do mouse para auto-clicar
+- CPS (cliques por segundo) ajustavel de 1 a 100
+- Detecta apenas cliques fisicos, ignora os cliques simulados
+- Interface minimalista e limpa
 
-## Usage
+## Como Usar
 
-1. Run `autoclicker.exe`
-2. Set your desired CPS with the slider
-3. Click "Enable"
-4. Hold left mouse button anywhere to auto-click
-5. Release to stop
-6. Click "Disable" when done
+1. Execute o `autoclicker.exe`
+2. Ajuste o CPS desejado com o slider
+3. Clique em "Enable"
+4. Segure o botao esquerdo do mouse em qualquer lugar para auto-clicar
+5. Solte para parar
+6. Clique em "Disable" quando terminar
 
-## Requirements
+## Requisitos
 
 - Windows 10/11
 
-## Building from Source
+## Compilar do Codigo Fonte
 
 Se preferir compilar voce mesmo:
 
@@ -40,18 +40,18 @@ cargo build --release
 
 Requer Rust 1.75+. O binario vai estar em `target/release/autoclicker.exe`.
 
-## How it Works
+## Como Funciona
 
-The app installs a low-level Windows mouse hook to detect when you press/release the left button. When clicking is enabled and you're holding the button, it simulates clicks at your configured rate.
+O app instala um hook de mouse de baixo nivel no Windows para detectar quando voce pressiona/solta o botao esquerdo. Quando o clicker esta ativado e voce esta segurando o botao, ele simula cliques na taxa configurada.
 
-The trick is distinguishing your real clicks from the simulated ones. Windows marks injected input with a special flag (`LLMHF_INJECTED`), so we just ignore events with that flag set. This prevents the infinite feedback loop you'd normally get.
+O truque e distinguir seus cliques reais dos simulados. O Windows marca input injetado com uma flag especial (`LLMHF_INJECTED`), entao ignoramos eventos com essa flag. Isso evita o loop infinito de feedback que normalmente aconteceria.
 
-## Known Limitations
+## Limitacoes Conhecidas
 
-- Windows only (uses Win32 API directly)
-- Some games with anti-cheat may block the input injection
-- Very high CPS (80+) might not be perfectly consistent due to thread scheduling
+- Apenas Windows (usa Win32 API diretamente)
+- Alguns jogos com anti-cheat podem bloquear a injecao de input
+- CPS muito alto (80+) pode nao ser perfeitamente consistente devido ao agendamento de threads
 
-## License
+## Licenca
 
 MIT
