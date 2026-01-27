@@ -7,22 +7,56 @@ on:
 
 jobs:
   build:
+    name: Build and Release
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Setup Rust
+      - name: Setup Rust toolchain
         uses: dtolnay/rust-action@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run tests
         run: cargo test --release
 
-      - name: Build
+      - name: Build release binary
         run: cargo build --release
+
+      - name: Get version from tag
+        id: version
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          name: Autoclicker ${{ steps.version.outputs.VERSION }}
+          body: |
+            ## Download
+
+            Baixe o `autoclicker.exe` abaixo e execute diretamente. Nao precisa instalar nada.
+
+            ## Como usar
+
+            1. Execute `autoclicker.exe`
+            2. Ajuste o CPS (cliques por segundo) com o slider
+            3. Clique em "Enable"
+            4. Segure o botao esquerdo do mouse para auto-clicar
+            5. Solte para parar
+
+            ## Changelog
+
+            Veja os commits incluidos nesta versao abaixo.
           files: target/release/autoclicker.exe
           generate_release_notes: true
+          fail_on_unmatched_files: true
