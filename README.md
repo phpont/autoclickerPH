@@ -1,57 +1,62 @@
-# Autoclicker
+# AutoClicker
 
-Um autoclicker para Windows que ativa enquanto voce segura o botao esquerdo do mouse. Sem hotkeys, sem configuracao complicada - so segurar e clicar.
+A tiny autoclicker for Windows.
+
+Turn it on, pick your CPS, hold left click and it clicks. Let go and it stops.
+
+That's basically the whole thing.
+
+## Why does this exist?
+
+When I was like 10, I used this Minecraft hacked client called Jigsaw.
+
+It had an autoclicker I really liked because of one specific thing: there was no keybind to keep toggling it on and off. You just held the left mouse button, it clicked while you were holding it, and the second you let go, it stopped.
+
+For some reason I never really found another standalone autoclicker that worked exactly like that.
+
+So years later I just made one to satisfy my inner child lol.
 
 ## Download
 
-**[Baixar ultima versao](https://github.com/phpont/autoclickerPH/releases/latest)**
+Grab the latest `.exe` from the [Releases](https://github.com/phpont/autoclickerPH/releases) page.
 
-Clique no link acima e baixe o `autoclicker.exe`. Execute diretamente, nao precisa instalar nada.
+No installer. Just download it and run it.
 
-## Funcionalidades
+Windows 10 and 11, x64.
 
-- Segure o botao esquerdo do mouse para auto-clicar
-- CPS (cliques por segundo) ajustavel de 1 a 100
-- Detecta apenas cliques fisicos, ignora os cliques simulados
-- Interface minimalista e limpa
+## How to use it
 
-## Como Usar
+1. Open AutoClicker
+2. Pick how many CPS you want
+3. Turn on `Auto click`
+4. Hold left click
+5. Turn off when you want it to stop
 
-1. Execute o `autoclicker.exe`
-2. Ajuste o CPS desejado com o slider
-3. Clique em "Enable"
-4. Segure o botao esquerdo do mouse em qualquer lugar para auto-clicar
-5. Solte para parar
-6. Clique em "Disable" quando terminar
 
-## Requisitos
+## Under the hood
 
-- Windows 10/11
+It's written in Rust and talks directly to Win32.
 
-## Compilar do Codigo Fonte
+The binary is really simple and does not use any UI framework. The release binary is currently around 280 KB.
 
-Se preferir compilar voce mesmo:
+The app listens for the physical left mouse button and generates clicks only while you're holding it.
 
-```bash
-git clone https://github.com/phpont/autoclickerPH.git
-cd autoclickerPH
+Some games or apps may block synthetic input, especially stuff running as Administrator or protected by anti-cheat.
+
+## Building from source
+
+If you actually want to mess with the code:
+
+```text
 cargo build --release
-```
+````
 
-Requer Rust 1.75+. O binario vai estar em `target/release/autoclicker.exe`.
+The project currently targets Windows x64.
 
-## Como Funciona
+## Made by
 
-O app instala um hook de mouse de baixo nivel no Windows para detectar quando voce pressiona/solta o botao esquerdo. Quando o clicker esta ativado e voce esta segurando o botao, ele simula cliques na taxa configurada.
+Paulo Pontarolo
 
-O truque e distinguir seus cliques reais dos simulados. O Windows marca input injetado com uma flag especial (`LLMHF_INJECTED`), entao ignoramos eventos com essa flag. Isso evita o loop infinito de feedback que normalmente aconteceria.
-
-## Limitacoes Conhecidas
-
-- Apenas Windows (usa Win32 API diretamente)
-- Alguns jogos com anti-cheat podem bloquear a injecao de input
-- CPS muito alto (80+) pode nao ser perfeitamente consistente devido ao agendamento de threads
-
-## Licenca
+## License
 
 MIT

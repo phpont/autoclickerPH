@@ -3,63 +3,114 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 jobs:
-  build:
-    name: Build and Release
-    runs-on: windows-latest
+  release:
+    runs-on: windows-2025
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          persist-credentials: false
 
-      - name: Run tests
-        run: cargo test --release
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
+          rustup show active-toolchain
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Verify version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $expected = "v$($metadata.packages[0].version)"
 
-      - name: Get version from tag
-        id: version
-        shell: bash
-        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          if ($env:RELEASE_TAG -ne $expected) {
+            throw "Tag $env:RELEASE_TAG does not match Cargo version $expected"
+          }
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+      - name: Check
+        shell: pwsh
+        run: |
+          cargo metadata --locked --format-version 1 | Out-Null
+          cargo fmt --check
+          cargo check --target x86_64-pc-windows-msvc --locked
+          cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
+          cargo test --target x86_64-pc-windows-msvc --locked
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cargo build --target x86_64-pc-windows-msvc --release --locked
+
+      - name: Verify executable metadata
+        shell: pwsh
+        run: |
+          $exe = Get-Item target\x86_64-pc-windows-msvc\release\autoclicker.exe
+          $info = $exe.VersionInfo
+
+          if ($info.CompanyName -ne "Paulo Pontarolo") {
+            throw "Unexpected CompanyName: $($info.CompanyName)"
+          }
+
+          if ($info.FileDescription -ne "AutoClicker") {
+            throw "Unexpected FileDescription: $($info.FileDescription)"
+          }
+
+          if ($info.ProductName -ne "AutoClicker") {
+            throw "Unexpected ProductName: $($info.ProductName)"
+          }
+
+          if ($info.OriginalFilename -ne "autoclicker.exe") {
+            throw "Unexpected OriginalFilename: $($info.OriginalFilename)"
+          }
+
+          if ($info.LegalCopyright -ne "Copyright © 2026 Paulo Pontarolo") {
+            throw "Unexpected LegalCopyright: $($info.LegalCopyright)"
+          }
+
+      - name: Prepare assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+
+          Copy-Item `
+            target\x86_64-pc-windows-msvc\release\autoclicker.exe `
+            dist\autoclicker.exe
+
+          $hash = (
+            Get-FileHash dist\autoclicker.exe -Algorithm SHA256
+          ).Hash.ToLowerInvariant()
+
+          "$hash  autoclicker.exe" |
+            Set-Content -Encoding ascii dist\autoclicker.exe.sha256
+
+      - name: Attest executable
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          name: Autoclicker ${{ steps.version.outputs.VERSION }}
-          body: |
-            ## Download
+          subject-path: dist/autoclicker.exe
 
-            Baixe o `autoclicker.exe` abaixo e execute diretamente. Nao precisa instalar nada.
-
-            ## Como usar
-
-            1. Execute `autoclicker.exe`
-            2. Ajuste o CPS (cliques por segundo) com o slider
-            3. Clique em "Enable"
-            4. Segure o botao esquerdo do mouse para auto-clicar
-            5. Solte para parar
-
-            ## Changelog
-
-            Veja os commits incluidos nesta versao abaixo.
-          files: target/release/autoclicker.exe
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$env:RELEASE_TAG" `
+            dist/autoclicker.exe `
+            dist/autoclicker.exe.sha256 `
+            --verify-tag `
+            --fail-on-no-commits `
+            --generate-notes `
+            --notes "Download the .exe below. No installer." `
+            --title "AutoClicker $env:RELEASE_TAG"

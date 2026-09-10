@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
+          rustup default 1.98.1
+
+      - name: Verify lockfile
+        shell: pwsh
+        run: cargo metadata --locked --format-version 1 | Out-Null
+
+      - name: Format
+        shell: pwsh
+        run: cargo fmt --check
+
+      - name: Clippy
+        shell: pwsh
+        run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
+
+      - name: Tests
+        shell: pwsh
+        run: cargo test --target x86_64-pc-windows-msvc --locked
+
+      - name: Release build
+        shell: pwsh
+        run: cargo build --target x86_64-pc-windows-msvc --release --locked

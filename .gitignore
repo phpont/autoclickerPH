@@ -1,8 +1,5 @@
-/target
-Cargo.lock
-*.exe
+debug/
+target/
+**/*.rs.bk
 *.pdb
-.idea/
-.vscode/
-*.log
-.claude
+rustc-ice-*.txt
