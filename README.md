@@ -2,7 +2,7 @@
 
 A tiny autoclicker for Windows.
 
-Turn it on, pick your CPS, hold left click and it clicks. Let go and it stops.
+Pick your CPS, toggle it with a configurable global bind, then hold left click. Let go and it stops.
 
 That's basically the whole thing.
 
@@ -28,9 +28,11 @@ Windows 10 and 11, x64.
 
 1. Open AutoClicker
 2. Pick how many CPS you want
-3. Turn on `Auto click`
+3. Use the global toggle bind (`V` by default) or the `Auto click` switch
 4. Hold left click
-5. Turn off when you want it to stop
+5. Let go to stop clicking; use the bind again to disable the autoclicker
+
+Click `Toggle bind` to capture another single key or mouse button. Right mouse, middle mouse, Mouse 4 and Mouse 5 are supported; `Esc` cancels bind capture.
 
 
 ## Under the hood

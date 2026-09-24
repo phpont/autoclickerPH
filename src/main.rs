@@ -5,9 +5,11 @@
 #[cfg(not(all(windows, target_arch = "x86_64", target_env = "msvc")))]
 compile_error!("autoclicker supports x86_64-pc-windows-msvc only");
 
+mod bind;
 mod engine;
 mod hook;
 mod injector;
+mod settings;
 mod shared;
 mod timing;
 mod ui;
@@ -24,7 +26,7 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let shared = Arc::new(
-        Shared::new()
+        Shared::new(settings::load_bind())
             .map_err(|error| format!("Failed to create synchronization events. Win32 {error}"))?,
     );
 

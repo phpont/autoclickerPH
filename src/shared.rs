@@ -9,6 +9,7 @@ pub const MIN_CPS: u32 = 1;
 pub const MAX_CPS: u32 = 100;
 pub const DEFAULT_CPS: u32 = 20;
 pub const WM_APP_STATE_CHANGED: u32 = WM_APP + 1;
+pub const WM_APP_BIND_CHANGED: u32 = WM_APP + 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -109,6 +110,8 @@ pub struct Shared {
     pub physical_down: AtomicBool,
     pub hook_installed: AtomicBool,
     pub cps: AtomicU32,
+    pub toggle_vk: AtomicU32,
+    pub bind_capture_active: AtomicBool,
     pub state: AtomicU32,
     pub error_kind: AtomicU32,
     pub win32_error: AtomicU32,
@@ -117,7 +120,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new() -> Result<Self, u32> {
+    pub fn new(toggle_vk: u32) -> Result<Self, u32> {
         Ok(Self {
             signals: Signals::new()?,
             enabled_requested: AtomicBool::new(false),
@@ -125,6 +128,8 @@ impl Shared {
             physical_down: AtomicBool::new(false),
             hook_installed: AtomicBool::new(false),
             cps: AtomicU32::new(DEFAULT_CPS),
+            toggle_vk: AtomicU32::new(toggle_vk),
+            bind_capture_active: AtomicBool::new(false),
             state: AtomicU32::new(RuntimeState::Disabled as u32),
             error_kind: AtomicU32::new(ErrorKind::None as u32),
             win32_error: AtomicU32::new(0),
@@ -166,12 +171,35 @@ impl Shared {
         }
         self.enabled_requested.store(enabled, Ordering::Release);
         self.signal_control();
+        self.notify_ui();
+    }
+
+    pub fn toggle_enabled_requested(&self) -> bool {
+        let enabled = !self.enabled_requested.fetch_xor(true, Ordering::AcqRel);
+        if enabled {
+            self.clear_error();
+        }
+        self.signal_control();
+        self.notify_ui();
+        enabled
     }
 
     pub fn set_cps(&self, cps: u32) {
         let cps = cps.clamp(MIN_CPS, MAX_CPS);
         if self.cps.swap(cps, Ordering::AcqRel) != cps {
             self.signal_control();
+            self.notify_ui();
+        }
+    }
+
+    pub fn set_toggle_vk(&self, vk: u32) {
+        if self.toggle_vk.swap(vk, Ordering::AcqRel) != vk {
+            self.notify_bind_changed();
+        }
+    }
+
+    pub fn set_bind_capture_active(&self, active: bool) {
+        if self.bind_capture_active.swap(active, Ordering::AcqRel) != active {
             self.notify_ui();
         }
     }
@@ -199,10 +227,18 @@ impl Shared {
     }
 
     pub fn notify_ui(&self) {
+        self.post_ui_message(WM_APP_STATE_CHANGED);
+    }
+
+    pub fn notify_bind_changed(&self) {
+        self.post_ui_message(WM_APP_BIND_CHANGED);
+    }
+
+    fn post_ui_message(&self, message: u32) {
         let hwnd = self.ui_hwnd.load(Ordering::Acquire);
         if hwnd != 0 {
             unsafe {
-                PostMessageW(hwnd as HWND, WM_APP_STATE_CHANGED, 0, 0);
+                PostMessageW(hwnd as HWND, message, 0, 0);
             }
         }
     }

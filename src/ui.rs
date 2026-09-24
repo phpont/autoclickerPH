@@ -9,10 +9,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateEllipticRgn, CreateFontW,
-    CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DT_LEFT, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    FillRgn, GetStockObject, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DT_CENTER, DT_LEFT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD,
+    FillRect, FillRgn, GetStockObject, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -31,10 +31,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
-use crate::shared::{MAX_CPS, MIN_CPS, RuntimeState, Shared, WM_APP_STATE_CHANGED};
+use crate::bind;
+use crate::hook;
+use crate::settings;
+use crate::shared::{
+    MAX_CPS, MIN_CPS, RuntimeState, Shared, WM_APP_BIND_CHANGED, WM_APP_STATE_CHANGED, debug_log,
+};
 
 const BASE_WIDTH: i32 = 380;
-const BASE_HEIGHT: i32 = 184;
+const BASE_HEIGHT: i32 = 224;
 const APP_ICON_RESOURCE_ID: usize = 1;
 
 const COLOR_BACKGROUND: u32 = rgb(18, 18, 20);
@@ -57,6 +62,7 @@ struct Layout {
     slider_track: RECT,
     slider_hit: RECT,
     toggle: RECT,
+    bind_button: RECT,
 }
 
 struct UiFonts {
@@ -116,6 +122,7 @@ struct UiState {
     shared: Arc<Shared>,
     slider_dragging: Cell<bool>,
     toggle_pressed: Cell<bool>,
+    bind_pressed: Cell<bool>,
     session_notifications_registered: Cell<bool>,
     fonts: UiFonts,
 }
@@ -126,6 +133,7 @@ impl UiState {
             shared,
             slider_dragging: Cell::new(false),
             toggle_pressed: Cell::new(false),
+            bind_pressed: Cell::new(false),
             session_notifications_registered: Cell::new(false),
             fonts: UiFonts::new(),
         }
@@ -151,6 +159,17 @@ impl UiState {
             unsafe {
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, &layout.toggle, 0);
+            }
+
+            return;
+        }
+
+        if point_in_rect(x, y, layout.bind_button) {
+            self.bind_pressed.set(true);
+
+            unsafe {
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, &layout.bind_button, 0);
             }
         }
     }
@@ -183,8 +202,23 @@ impl UiState {
             }
 
             if point_in_rect(x, y, layout.toggle) {
-                let next = !self.shared.enabled_requested.load(Ordering::Acquire);
-                self.shared.set_enabled_requested(next);
+                self.shared.toggle_enabled_requested();
+                let _ = hook::request_sync(&self.shared);
+            }
+
+            return;
+        }
+
+        if self.bind_pressed.replace(false) {
+            unsafe {
+                ReleaseCapture();
+                InvalidateRect(hwnd, &layout.bind_button, 0);
+            }
+
+            if point_in_rect(x, y, layout.bind_button) {
+                let capturing = self.shared.bind_capture_active.load(Ordering::Acquire);
+                self.shared.set_bind_capture_active(!capturing);
+                let _ = hook::request_sync(&self.shared);
             }
         }
     }
@@ -192,8 +226,9 @@ impl UiState {
     fn handle_capture_changed(&self, hwnd: HWND) {
         let slider_was_dragging = self.slider_dragging.replace(false);
         let toggle_was_pressed = self.toggle_pressed.replace(false);
+        let bind_was_pressed = self.bind_pressed.replace(false);
 
-        if slider_was_dragging || toggle_was_pressed {
+        if slider_was_dragging || toggle_was_pressed || bind_was_pressed {
             unsafe {
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -423,6 +458,19 @@ unsafe extern "system" fn window_proc(
             0
         }
 
+        WM_APP_BIND_CHANGED => {
+            let vk = state.shared.toggle_vk.load(Ordering::Acquire);
+            if let Err(error) = settings::save_bind(vk) {
+                debug_log(&format!("SETTINGS_SAVE_FAILED={error}"));
+            }
+
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+
+            0
+        }
+
         WM_LBUTTONDOWN => {
             let (x, y) = point_from_lparam(lparam);
             state.handle_left_down(hwnd, x, y);
@@ -448,10 +496,14 @@ unsafe extern "system" fn window_proc(
 
         WM_POWERBROADCAST => {
             match wparam as u32 {
-                PBT_APMSUSPEND => state.shared.set_session_active(false),
+                PBT_APMSUSPEND => {
+                    state.shared.set_session_active(false);
+                    let _ = hook::request_sync(&state.shared);
+                }
 
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                     state.shared.set_session_active(true);
+                    let _ = hook::request_sync(&state.shared);
                 }
 
                 _ => {}
@@ -462,8 +514,14 @@ unsafe extern "system" fn window_proc(
 
         WM_WTSSESSION_CHANGE => {
             match wparam as u32 {
-                WTS_SESSION_LOCK => state.shared.set_session_active(false),
-                WTS_SESSION_UNLOCK => state.shared.set_session_active(true),
+                WTS_SESSION_LOCK => {
+                    state.shared.set_session_active(false);
+                    let _ = hook::request_sync(&state.shared);
+                }
+                WTS_SESSION_UNLOCK => {
+                    state.shared.set_session_active(true);
+                    let _ = hook::request_sync(&state.shared);
+                }
                 _ => {}
             }
 
@@ -500,9 +558,12 @@ unsafe extern "system" fn window_proc(
         WM_DESTROY => {
             state.shared.ui_hwnd.store(0, Ordering::Release);
             state.shared.set_enabled_requested(false);
+            state.shared.set_bind_capture_active(false);
+            let _ = hook::request_sync(&state.shared);
 
             state.slider_dragging.set(false);
             state.toggle_pressed.set(false);
+            state.bind_pressed.set(false);
             state.unregister_session_notifications(hwnd);
 
             unsafe {
@@ -539,6 +600,8 @@ fn paint(hwnd: HWND, state: &UiState) {
     let runtime_state = state.shared.state();
     let cps = state.shared.cps.load(Ordering::Acquire);
     let enabled = state.shared.enabled_requested.load(Ordering::Acquire);
+    let toggle_vk = state.shared.toggle_vk.load(Ordering::Acquire);
+    let bind_capturing = state.shared.bind_capture_active.load(Ordering::Acquire);
 
     draw_text(
         hdc,
@@ -591,20 +654,54 @@ fn paint(hwnd: HWND, state: &UiState) {
 
     draw_toggle(hdc, layout.toggle, enabled, state.toggle_pressed.get(), dpi);
 
-    let (helper_text, helper_color) = match runtime_state {
-        RuntimeState::AwaitRelease => ("Release the mouse button to start.", COLOR_TEXT_SECONDARY),
+    draw_text(
+        hdc,
+        "Toggle bind",
+        scaled_rect(24, 142, 220, 170, dpi),
+        COLOR_TEXT,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        state.fonts.label(),
+    );
 
-        RuntimeState::Paused => ("Paused while Windows is unavailable.", COLOR_TEXT_SECONDARY),
+    let bind_text = if bind_capturing {
+        "Press...".to_owned()
+    } else {
+        bind::label(toggle_vk)
+    };
 
-        RuntimeState::Error => ("Input unavailable.", COLOR_ERROR),
+    draw_bind_button(
+        hdc,
+        layout.bind_button,
+        &bind_text,
+        bind_capturing,
+        state.bind_pressed.get(),
+        dpi,
+        state.fonts.body(),
+    );
 
-        _ => ("Hold the left mouse button to click.", COLOR_TEXT_SECONDARY),
+    let (helper_text, helper_color) = if bind_capturing {
+        (
+            "Press a key or mouse button. Esc cancels.",
+            COLOR_TEXT_SECONDARY,
+        )
+    } else {
+        match runtime_state {
+            RuntimeState::AwaitRelease => {
+                ("Release the mouse button to start.", COLOR_TEXT_SECONDARY)
+            }
+
+            RuntimeState::Paused => ("Paused while Windows is unavailable.", COLOR_TEXT_SECONDARY),
+
+            RuntimeState::Error => ("Input unavailable.", COLOR_ERROR),
+
+            _ => ("Hold the left mouse button to click.", COLOR_TEXT_SECONDARY),
+        }
     };
 
     draw_text(
         hdc,
         helper_text,
-        scaled_rect(24, 145, 356, 166, dpi),
+        scaled_rect(24, 188, 356, 210, dpi),
         helper_color,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         state.fonts.body(),
@@ -686,6 +783,34 @@ fn draw_toggle(hdc: *mut core::ffi::c_void, rect: RECT, enabled: bool, pressed: 
     fill_ellipse(hdc, thumb, COLOR_THUMB);
 }
 
+fn draw_bind_button(
+    hdc: *mut core::ffi::c_void,
+    rect: RECT,
+    text: &str,
+    active: bool,
+    pressed: bool,
+    dpi: u32,
+    font: *mut core::ffi::c_void,
+) {
+    let color = if active {
+        COLOR_ACCENT
+    } else if pressed {
+        COLOR_TOGGLE_OFF_PRESSED
+    } else {
+        COLOR_TRACK
+    };
+
+    fill_round_rect(hdc, rect, scale(6, dpi), color);
+    draw_text(
+        hdc,
+        text,
+        rect,
+        COLOR_TEXT,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        font,
+    );
+}
+
 fn layout_for(hwnd: HWND) -> Layout {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     layout_for_dpi(dpi)
@@ -696,6 +821,7 @@ fn layout_for_dpi(dpi: u32) -> Layout {
         slider_track: scaled_rect(31, 57, 349, 61, dpi),
         slider_hit: scaled_rect(20, 46, 360, 76, dpi),
         toggle: scaled_rect(314, 105, 356, 127, dpi),
+        bind_button: scaled_rect(270, 142, 356, 170, dpi),
     }
 }
 
