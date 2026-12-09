@@ -1,380 +1,325 @@
 use std::ptr::null;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateWaitableTimerExW,
-    GetCurrentThread, INFINITE, SYNCHRONIZATION_SYNCHRONIZE, SetThreadPriority, SetWaitableTimerEx,
-    THREAD_PRIORITY_ABOVE_NORMAL, TIMER_MODIFY_STATE, WaitForMultipleObjects,
+    GetCurrentProcessId, GetCurrentThread, INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
+    SetThreadPriority, SetWaitableTimerEx, THREAD_PRIORITY_ABOVE_NORMAL, TIMER_MODIFY_STATE,
+    WaitForMultipleObjects,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumThreadWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_SWAPBUTTON,
+};
+use windows_sys::core::BOOL;
 
-use crate::hook;
+use crate::config::Config;
 use crate::injector;
-use crate::shared::{ErrorKind, RuntimeState, Shared, as_handle, debug_log};
-use crate::timing::{Scheduler, qpc_delta_to_relative_100ns};
+use crate::input::Input;
+use crate::queue::RING_CAPACITY;
+use crate::runtime::{
+    EngineState, Fault, FaultKind, Foreground, KeyMask, Platform, PulseOutcome, Runtime, Snapshot,
+};
+use crate::shared::Shared;
+use crate::timing::qpc_delta_to_relative_100ns;
 
-pub fn spawn(shared: Arc<Shared>) -> Result<JoinHandle<()>, String> {
+pub fn spawn(shared: Arc<Shared>, config: Config) -> Result<JoinHandle<()>, String> {
     thread::Builder::new()
         .name("autoclicker-engine".to_owned())
-        .spawn(move || engine_thread(shared))
-        .map_err(|error| error.to_string())
+        .spawn(move || engine_thread(&shared, config))
+        .map_err(|error| format!("Failed to start the engine thread: {error}"))
 }
 
-fn engine_thread(shared: Arc<Shared>) {
+struct Timer {
+    handle: usize,
+    high_resolution: bool,
+}
+
+impl Timer {
+    fn create() -> Result<Self, u32> {
+        let access = TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE;
+        let high = unsafe {
+            CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                access,
+            )
+        };
+        if !high.is_null() {
+            return Ok(Self {
+                handle: high as usize,
+                high_resolution: true,
+            });
+        }
+        let fallback = unsafe { CreateWaitableTimerExW(null(), null(), 0, access) };
+        if fallback.is_null() {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(Self {
+                handle: fallback as usize,
+                high_resolution: false,
+            })
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.handle as HANDLE
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        unsafe {
+            CancelWaitableTimer(self.handle());
+            CloseHandle(self.handle());
+        }
+    }
+}
+
+fn engine_thread(shared: &Shared, config: Config) {
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
-    let frequency = match qpc_frequency() {
-        Ok(value) => value,
-        Err(error) => {
-            shared.set_error(ErrorKind::PerformanceCounter, error);
+    let resources = qpc_frequency()
+        .map_err(|error| (FaultKind::Clock, error))
+        .and_then(|frequency| {
+            Timer::create()
+                .map(|timer| (frequency, timer))
+                .map_err(|error| (FaultKind::Timer, error))
+        });
+    let (frequency, timer) = match resources {
+        Ok(resources) => resources,
+        Err((kind, error)) => {
+            shared.publish_snapshot(Snapshot {
+                state: EngineState::Faulted,
+                fault: Some(Fault {
+                    kind,
+                    win32: Some(error),
+                    fatal: true,
+                }),
+                ..Snapshot::default()
+            });
             return;
         }
     };
 
-    let timer = match create_waitable_timer() {
-        Ok(timer) => timer,
-        Err(error) => {
-            shared.set_error(ErrorKind::TimerCreate, error);
-            return;
-        }
+    let mut platform = Win32Platform {
+        shared,
+        timer: timer.handle(),
+        frequency,
+        process_id: unsafe { GetCurrentProcessId() },
     };
+    let mut runtime = Runtime::new(frequency, config, &mut platform);
+    let [shutdown, control, input] = shared.wait_handles();
+    let handles = [shutdown, control, input, timer.handle()];
+    let mut requests = Vec::new();
+    let mut published = None;
 
-    let handles = [
-        as_handle(shared.signals.shutdown),
-        as_handle(shared.signals.control),
-        as_handle(shared.signals.hook),
-        as_handle(shared.signals.input),
-        timer,
-    ];
-
-    let mut active = false;
-    let mut last_cps = shared.cps.load(Ordering::Acquire);
-    let mut scheduler = Scheduler::new(frequency, last_cps);
-
-    debug_log("ENGINE_THREAD_READY");
-
-    'main: loop {
+    loop {
         let wait =
             unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
-
-        match wait {
-            0 => break 'main,
-            1 => {
-                if !handle_control(
-                    &shared,
-                    timer,
-                    frequency,
-                    &mut scheduler,
-                    &mut active,
-                    &mut last_cps,
-                ) {
-                    break 'main;
-                }
-            }
-            2 => handle_hook_status(&shared, timer, &mut active),
-            3 => {
-                if !handle_input(&shared, timer, frequency, &mut scheduler, active, last_cps) {
-                    active = false;
-                }
-            }
-            4 => {
-                if !handle_timer(&shared, timer, frequency, &mut scheduler, active) {
-                    active = false;
-                }
-            }
+        match wait.wrapping_sub(WAIT_OBJECT_0) {
+            0 => break,
+            1 | 2 => {}
+            3 => runtime.on_timer_fired(),
             _ => {
-                shared.set_error(ErrorKind::Wait, unsafe { GetLastError() });
-                break 'main;
+                runtime.fail(
+                    FaultKind::Wait,
+                    Some(unsafe { GetLastError() }),
+                    true,
+                    &mut platform,
+                );
+                publish(shared, &runtime, &timer, &mut published);
+                break;
             }
         }
-    }
 
-    unsafe {
-        CancelWaitableTimer(timer);
-        CloseHandle(timer);
-    }
-
-    debug_log("ENGINE_THREAD_STOPPED");
-}
-
-fn handle_control(
-    shared: &Shared,
-    timer: *mut core::ffi::c_void,
-    frequency: i64,
-    scheduler: &mut Scheduler,
-    active: &mut bool,
-    last_cps: &mut u32,
-) -> bool {
-    let desired = shared.enabled_requested.load(Ordering::Acquire)
-        && shared.session_active.load(Ordering::Acquire);
-
-    if desired != *active {
-        unsafe {
-            CancelWaitableTimer(timer);
+        if let Some(error) = shared.hook_failure() {
+            runtime.fail(FaultKind::HookLost, Some(error), true, &mut platform);
         }
-        *active = desired;
-        shared.physical_down.store(false, Ordering::Release);
-
-        if desired {
-            shared.set_state(RuntimeState::Arming);
-        } else if shared.enabled_requested.load(Ordering::Acquire) {
-            shared.set_state(RuntimeState::Paused);
-        } else if shared.state() != RuntimeState::Error {
-            shared.set_state(RuntimeState::Disabled);
+        if shared.wake_failed() {
+            runtime.fail(FaultKind::WakeFailed, None, true, &mut platform);
         }
+        runtime.sync_stop_latch(&mut platform);
 
-        if !hook::request_sync(shared) {
-            shared.set_error(ErrorKind::HookInstall, 0);
-            *active = false;
-            return false;
-        }
-    }
-
-    let cps = shared.cps.load(Ordering::Acquire).clamp(1, 100);
-    if cps != *last_cps {
-        *last_cps = cps;
-        if *active && shared.state() == RuntimeState::Clicking {
-            let now = match qpc_now() {
-                Ok(value) => value,
-                Err(error) => {
-                    shared.set_error(ErrorKind::PerformanceCounter, error);
-                    fault_and_disarm(shared, timer);
-                    *active = false;
-                    return false;
-                }
+        let overflow = shared.take_overflow();
+        for _ in 0..RING_CAPACITY {
+            let Some(event) = shared.ring.pop() else {
+                break;
             };
-            scheduler.reset_from(now, cps);
-            if !arm_timer(timer, now, scheduler.next_deadline(), frequency) {
-                shared.set_error(ErrorKind::TimerArm, unsafe { GetLastError() });
-                fault_and_disarm(shared, timer);
-                *active = false;
-                return false;
-            }
+            runtime.handle_event(event, &mut platform);
+        }
+        if overflow {
+            runtime.fail(FaultKind::QueueOverflow, None, false, &mut platform);
+            runtime.resync_held(&mut platform);
+        }
+
+        shared.drain_commands(&mut requests);
+        for request in requests.drain(..) {
+            runtime.handle_request(request, &mut platform);
+        }
+
+        runtime.service(&mut platform);
+
+        if !publish(shared, &runtime, &timer, &mut published) && runtime.is_emitting_state() {
+            runtime.fail(FaultKind::UiNotify, None, false, &mut platform);
+            publish(shared, &runtime, &timer, &mut published);
+        }
+    }
+}
+
+fn publish(
+    shared: &Shared,
+    runtime: &Runtime,
+    timer: &Timer,
+    published: &mut Option<Snapshot>,
+) -> bool {
+    let mut snapshot = runtime.snapshot();
+    snapshot.timer_fallback = !timer.high_resolution;
+    if *published == Some(snapshot) {
+        return true;
+    }
+    let notified = shared.publish_snapshot(snapshot);
+    *published = notified.then_some(snapshot);
+    notified
+}
+
+struct Win32Platform<'a> {
+    shared: &'a Shared,
+    timer: HANDLE,
+    frequency: i64,
+    process_id: u32,
+}
+
+impl Platform for Win32Platform<'_> {
+    fn now(&mut self) -> Result<i64, u32> {
+        let mut value = 0_i64;
+        if unsafe { QueryPerformanceCounter(&mut value) } == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(value)
         }
     }
 
-    true
-}
-
-fn handle_hook_status(shared: &Shared, timer: *mut core::ffi::c_void, active: &mut bool) {
-    if !*active {
-        return;
+    fn current_seq(&self) -> u64 {
+        self.shared.current_seq()
     }
 
-    if !shared.hook_installed.load(Ordering::Acquire) {
-        if shared.state() != RuntimeState::Error {
-            shared.set_error(
-                ErrorKind::HookInstall,
-                shared.win32_error.load(Ordering::Acquire),
+    fn stop_seq(&self) -> u64 {
+        self.shared.stop_seq()
+    }
+
+    fn foreground(&mut self) -> Foreground {
+        let window = unsafe { GetForegroundWindow() };
+        if window.is_null() {
+            return Foreground::Unknown;
+        }
+        let mut process_id = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, &mut process_id);
+        }
+        if process_id == self.process_id && unsafe { IsIconic(window) } == 0 {
+            Foreground::Own
+        } else {
+            Foreground::External
+        }
+    }
+
+    fn own_window_at(&mut self, point: Option<(i32, i32)>) -> Result<bool, u32> {
+        let point = match point {
+            Some((x, y)) => POINT { x, y },
+            None => {
+                let mut cursor = POINT { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut cursor) } == 0 {
+                    return Err(unsafe { GetLastError() });
+                }
+                cursor
+            }
+        };
+        let ui_thread = self.shared.ui_thread();
+        if ui_thread == 0 {
+            return Err(0);
+        }
+        let mut probe = Probe { point, hit: false };
+        unsafe {
+            EnumThreadWindows(
+                ui_thread,
+                Some(probe_window),
+                &mut probe as *mut Probe as LPARAM,
             );
         }
-        shared.enabled_requested.store(false, Ordering::Release);
-        *active = false;
-        let _ = hook::request_sync(shared);
-        return;
+        Ok(probe.hit)
     }
 
-    let physically_down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0;
-    shared
-        .physical_down
-        .store(physically_down, Ordering::Release);
-    unsafe {
-        CancelWaitableTimer(timer);
+    fn async_down(&mut self, vk: u8) -> bool {
+        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
     }
 
-    if physically_down {
-        shared.set_state(RuntimeState::AwaitRelease);
-    } else {
-        shared.set_state(RuntimeState::Armed);
-    }
-}
-
-fn handle_input(
-    shared: &Shared,
-    timer: *mut core::ffi::c_void,
-    frequency: i64,
-    scheduler: &mut Scheduler,
-    active: bool,
-    cps: u32,
-) -> bool {
-    if !active {
-        return true;
+    fn mouse_buttons_swapped(&mut self) -> bool {
+        unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
     }
 
-    let held = shared.physical_down.load(Ordering::Acquire);
+    fn send_pulse(&mut self, input: Input) -> PulseOutcome {
+        injector::pulse(input)
+    }
 
-    match shared.state() {
-        RuntimeState::AwaitRelease if !held => {
-            shared.set_state(RuntimeState::Armed);
+    fn arm_timer(&mut self, now: i64, deadline: i64) -> Result<(), u32> {
+        let due = qpc_delta_to_relative_100ns(deadline.saturating_sub(now), self.frequency);
+        if unsafe { SetWaitableTimerEx(self.timer, &due, 0, None, null(), null(), 0) } == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
         }
-        RuntimeState::Armed if held => {
-            if !safe_to_inject(shared) {
-                return true;
-            }
-
-            if let Err(error) = injector::click_left() {
-                shared.set_error(ErrorKind::SendInput, error);
-                fault_and_disarm(shared, timer);
-                return false;
-            }
-
-            let now = match qpc_now() {
-                Ok(value) => value,
-                Err(error) => {
-                    shared.set_error(ErrorKind::PerformanceCounter, error);
-                    fault_and_disarm(shared, timer);
-                    return false;
-                }
-            };
-
-            scheduler.reset_from(now, cps);
-            if !arm_timer(timer, now, scheduler.next_deadline(), frequency) {
-                shared.set_error(ErrorKind::TimerArm, unsafe { GetLastError() });
-                fault_and_disarm(shared, timer);
-                return false;
-            }
-
-            shared.set_state(RuntimeState::Clicking);
-        }
-        RuntimeState::Clicking if !held => {
-            unsafe {
-                CancelWaitableTimer(timer);
-            }
-            shared.set_state(RuntimeState::Armed);
-        }
-        _ => {}
     }
 
-    true
-}
-
-fn handle_timer(
-    shared: &Shared,
-    timer: *mut core::ffi::c_void,
-    frequency: i64,
-    scheduler: &mut Scheduler,
-    active: bool,
-) -> bool {
-    if !active
-        || shared.state() != RuntimeState::Clicking
-        || !shared.enabled_requested.load(Ordering::Acquire)
-        || !shared.session_active.load(Ordering::Acquire)
-        || !shared.physical_down.load(Ordering::Acquire)
-    {
+    fn cancel_timer(&mut self) {
         unsafe {
-            CancelWaitableTimer(timer);
+            CancelWaitableTimer(self.timer);
         }
-        return true;
     }
 
-    if cursor_outside_ui(shared)
-        && let Err(error) = injector::click_left()
-    {
-        shared.set_error(ErrorKind::SendInput, error);
-        fault_and_disarm(shared, timer);
-        return false;
+    fn publish_mask(&mut self, mask: &KeyMask, emergency: Input) {
+        self.shared.set_mask(mask, emergency.vk());
     }
+}
 
-    let now = match qpc_now() {
-        Ok(value) => value,
-        Err(error) => {
-            shared.set_error(ErrorKind::PerformanceCounter, error);
-            fault_and_disarm(shared, timer);
-            return false;
-        }
+struct Probe {
+    point: POINT,
+    hit: bool,
+}
+
+unsafe extern "system" fn probe_window(window: HWND, lparam: LPARAM) -> BOOL {
+    let probe = unsafe { &mut *(lparam as *mut Probe) };
+    if unsafe { IsWindowVisible(window) } == 0 || unsafe { IsIconic(window) } != 0 {
+        return 1;
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
     };
-
-    scheduler.advance_after_fire(now);
-    if !arm_timer(timer, now, scheduler.next_deadline(), frequency) {
-        shared.set_error(ErrorKind::TimerArm, unsafe { GetLastError() });
-        fault_and_disarm(shared, timer);
-        return false;
-    }
-
-    true
-}
-
-fn safe_to_inject(shared: &Shared) -> bool {
-    shared.enabled_requested.load(Ordering::Acquire)
-        && shared.session_active.load(Ordering::Acquire)
-        && shared.physical_down.load(Ordering::Acquire)
-        && cursor_outside_ui(shared)
-}
-
-fn cursor_outside_ui(shared: &Shared) -> bool {
-    let hwnd = shared.ui_hwnd.load(Ordering::Acquire);
-    if hwnd == 0 {
-        return false;
-    }
-
-    let mut point: POINT = unsafe { std::mem::zeroed() };
-    let mut rect: RECT = unsafe { std::mem::zeroed() };
-
-    if unsafe { GetCursorPos(&mut point) } == 0
-        || unsafe { GetWindowRect(hwnd as _, &mut rect) } == 0
+    let p = probe.point;
+    if unsafe { GetWindowRect(window, &mut rect) } == 0
+        || p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom
     {
-        return false;
+        probe.hit = true;
+        return 0;
     }
-
-    point.x < rect.left || point.x >= rect.right || point.y < rect.top || point.y >= rect.bottom
-}
-
-fn fault_and_disarm(shared: &Shared, timer: *mut core::ffi::c_void) {
-    unsafe {
-        CancelWaitableTimer(timer);
-    }
-    shared.enabled_requested.store(false, Ordering::Release);
-    shared.physical_down.store(false, Ordering::Release);
-    let _ = hook::request_sync(shared);
-}
-
-fn create_waitable_timer() -> Result<*mut core::ffi::c_void, u32> {
-    let desired_access = TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE;
-    let high_resolution = unsafe {
-        CreateWaitableTimerExW(
-            null(),
-            null(),
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            desired_access,
-        )
-    };
-
-    if !high_resolution.is_null() {
-        return Ok(high_resolution);
-    }
-
-    let fallback = unsafe { CreateWaitableTimerExW(null(), null(), 0, desired_access) };
-    if fallback.is_null() {
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(fallback)
-    }
-}
-
-fn arm_timer(timer: *mut core::ffi::c_void, now: i64, deadline: i64, frequency: i64) -> bool {
-    let due_time = qpc_delta_to_relative_100ns(deadline.saturating_sub(now), frequency);
-    unsafe { SetWaitableTimerEx(timer, &due_time, 0, None, null(), null(), 0) != 0 }
+    1
 }
 
 fn qpc_frequency() -> Result<i64, u32> {
     let mut value = 0_i64;
     if unsafe { QueryPerformanceFrequency(&mut value) } == 0 || value <= 0 {
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(value)
-    }
-}
-
-fn qpc_now() -> Result<i64, u32> {
-    let mut value = 0_i64;
-    if unsafe { QueryPerformanceCounter(&mut value) } == 0 {
         Err(unsafe { GetLastError() })
     } else {
         Ok(value)

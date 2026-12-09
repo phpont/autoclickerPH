@@ -1,283 +1,316 @@
+use std::collections::VecDeque;
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-pub const MIN_CPS: u32 = 1;
-pub const MAX_CPS: u32 = 100;
-pub const DEFAULT_CPS: u32 = 20;
-pub const WM_APP_STATE_CHANGED: u32 = WM_APP + 1;
-pub const WM_APP_BIND_CHANGED: u32 = WM_APP + 2;
+use crate::queue::{EventRing, RawEvent};
+use crate::runtime::{Command, KeyMask, Request, Snapshot};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum RuntimeState {
-    Disabled = 0,
-    Arming = 1,
-    AwaitRelease = 2,
-    Armed = 3,
-    Clicking = 4,
-    Paused = 5,
-    Error = 6,
+pub const WM_APP_STATE_CHANGED: u32 = WM_APP + 1;
+const COMMAND_CAPACITY: usize = 64;
+const NO_HOOK_FAILURE: u64 = u64::MAX;
+
+struct Event(usize);
+
+impl Event {
+    fn new() -> Result<Self, u32> {
+        let handle = unsafe { CreateEventW(null(), 0, 0, null()) };
+        if handle.is_null() {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(Self(handle as usize))
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0 as HANDLE
+    }
+
+    fn set(&self) -> bool {
+        unsafe { SetEvent(self.handle()) != 0 }
+    }
 }
 
-impl RuntimeState {
-    pub fn from_raw(value: u32) -> Self {
-        match value {
-            1 => Self::Arming,
-            2 => Self::AwaitRelease,
-            3 => Self::Armed,
-            4 => Self::Clicking,
-            5 => Self::Paused,
-            6 => Self::Error,
-            _ => Self::Disabled,
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.handle());
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum ErrorKind {
-    None = 0,
-    HookInstall = 1,
-    TimerCreate = 2,
-    TimerArm = 3,
-    PerformanceCounter = 4,
-    SendInput = 5,
-    Wait = 6,
-    HookLoop = 7,
-}
-
-pub struct Signals {
-    pub control: usize,
-    pub input: usize,
-    pub hook: usize,
-    pub shutdown: usize,
-}
-
-impl Signals {
-    pub fn new() -> Result<Self, u32> {
-        let control = create_auto_reset_event()?;
-        let input = match create_auto_reset_event() {
-            Ok(value) => value,
-            Err(error) => {
-                close_raw(control);
-                return Err(error);
-            }
-        };
-        let hook = match create_auto_reset_event() {
-            Ok(value) => value,
-            Err(error) => {
-                close_raw(input);
-                close_raw(control);
-                return Err(error);
-            }
-        };
-        let shutdown = match create_auto_reset_event() {
-            Ok(value) => value,
-            Err(error) => {
-                close_raw(hook);
-                close_raw(input);
-                close_raw(control);
-                return Err(error);
-            }
-        };
-
-        Ok(Self {
-            control,
-            input,
-            hook,
-            shutdown,
-        })
-    }
-}
-
-impl Drop for Signals {
-    fn drop(&mut self) {
-        close_raw(self.shutdown);
-        close_raw(self.hook);
-        close_raw(self.input);
-        close_raw(self.control);
-    }
+pub enum PushError {
+    Full,
+    Signal,
 }
 
 pub struct Shared {
-    pub signals: Signals,
-    pub enabled_requested: AtomicBool,
-    pub session_active: AtomicBool,
-    pub physical_down: AtomicBool,
-    pub hook_installed: AtomicBool,
-    pub cps: AtomicU32,
-    pub toggle_vk: AtomicU32,
-    pub bind_capture_active: AtomicBool,
-    pub state: AtomicU32,
-    pub error_kind: AtomicU32,
-    pub win32_error: AtomicU32,
-    pub ui_hwnd: AtomicUsize,
+    control: Event,
+    input: Event,
+    shutdown: Event,
+    seq: AtomicU64,
+    stop_seq: AtomicU64,
+    pub ring: EventRing,
+    overflow: AtomicBool,
+    wake_failed: AtomicBool,
+    hook_failure: AtomicU64,
+    mask: [AtomicU64; 4],
+    emergency_vk: AtomicU32,
+    commands: Mutex<VecDeque<Request>>,
+    snapshot: Mutex<Snapshot>,
+    ui_hwnd: AtomicUsize,
+    ui_thread_id: AtomicU32,
+    ui_notify_posted: AtomicBool,
     pub hook_thread_id: AtomicU32,
 }
 
 impl Shared {
-    pub fn new(toggle_vk: u32) -> Result<Self, u32> {
+    pub fn new() -> Result<Self, u32> {
         Ok(Self {
-            signals: Signals::new()?,
-            enabled_requested: AtomicBool::new(false),
-            session_active: AtomicBool::new(true),
-            physical_down: AtomicBool::new(false),
-            hook_installed: AtomicBool::new(false),
-            cps: AtomicU32::new(DEFAULT_CPS),
-            toggle_vk: AtomicU32::new(toggle_vk),
-            bind_capture_active: AtomicBool::new(false),
-            state: AtomicU32::new(RuntimeState::Disabled as u32),
-            error_kind: AtomicU32::new(ErrorKind::None as u32),
-            win32_error: AtomicU32::new(0),
+            control: Event::new()?,
+            input: Event::new()?,
+            shutdown: Event::new()?,
+            seq: AtomicU64::new(0),
+            stop_seq: AtomicU64::new(0),
+            ring: EventRing::new(),
+            overflow: AtomicBool::new(false),
+            wake_failed: AtomicBool::new(false),
+            hook_failure: AtomicU64::new(NO_HOOK_FAILURE),
+            mask: Default::default(),
+            emergency_vk: AtomicU32::new(0),
+            commands: Mutex::new(VecDeque::with_capacity(COMMAND_CAPACITY)),
+            snapshot: Mutex::new(Snapshot::default()),
             ui_hwnd: AtomicUsize::new(0),
+            ui_thread_id: AtomicU32::new(0),
+            ui_notify_posted: AtomicBool::new(false),
             hook_thread_id: AtomicU32::new(0),
         })
     }
 
-    pub fn state(&self) -> RuntimeState {
-        RuntimeState::from_raw(self.state.load(Ordering::Acquire))
+    pub fn wait_handles(&self) -> [HANDLE; 3] {
+        [
+            self.shutdown.handle(),
+            self.control.handle(),
+            self.input.handle(),
+        ]
     }
 
-    pub fn set_state(&self, state: RuntimeState) {
-        let previous = self.state.swap(state as u32, Ordering::AcqRel);
-        if previous != state as u32 {
-            self.notify_ui();
-            #[cfg(debug_assertions)]
-            debug_log(&format!("STATE={state:?}"));
-        }
+    pub fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub fn set_error(&self, kind: ErrorKind, win32_error: u32) {
-        self.error_kind.store(kind as u32, Ordering::Release);
-        self.win32_error.store(win32_error, Ordering::Release);
-        self.set_state(RuntimeState::Error);
-        #[cfg(debug_assertions)]
-        debug_log(&format!("ERROR={kind:?} WIN32={win32_error}"));
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
     }
 
-    pub fn clear_error(&self) {
-        self.error_kind
-            .store(ErrorKind::None as u32, Ordering::Release);
-        self.win32_error.store(0, Ordering::Release);
+    pub fn stop_seq(&self) -> u64 {
+        self.stop_seq.load(Ordering::Acquire)
     }
 
-    pub fn set_enabled_requested(&self, enabled: bool) {
-        if enabled {
-            self.clear_error();
-        }
-        self.enabled_requested.store(enabled, Ordering::Release);
-        self.signal_control();
-        self.notify_ui();
+    pub fn request_stop(&self) -> bool {
+        let seq = self.next_seq();
+        self.stop_seq.fetch_max(seq, Ordering::AcqRel);
+        self.control.set()
     }
 
-    pub fn toggle_enabled_requested(&self) -> bool {
-        let enabled = !self.enabled_requested.fetch_xor(true, Ordering::AcqRel);
-        if enabled {
-            self.clear_error();
-        }
-        self.signal_control();
-        self.notify_ui();
-        enabled
+    pub fn signal_shutdown(&self) -> bool {
+        self.shutdown.set()
     }
 
-    pub fn set_cps(&self, cps: u32) {
-        let cps = cps.clamp(MIN_CPS, MAX_CPS);
-        if self.cps.swap(cps, Ordering::AcqRel) != cps {
-            self.signal_control();
-            self.notify_ui();
-        }
-    }
-
-    pub fn set_toggle_vk(&self, vk: u32) {
-        if self.toggle_vk.swap(vk, Ordering::AcqRel) != vk {
-            self.notify_bind_changed();
-        }
-    }
-
-    pub fn set_bind_capture_active(&self, active: bool) {
-        if self.bind_capture_active.swap(active, Ordering::AcqRel) != active {
-            self.notify_ui();
-        }
-    }
-
-    pub fn set_session_active(&self, active: bool) {
-        if self.session_active.swap(active, Ordering::AcqRel) != active {
-            self.signal_control();
-        }
-    }
-
-    pub fn signal_control(&self) {
-        set_raw_event(self.signals.control);
-    }
-
-    pub fn signal_input(&self) {
-        set_raw_event(self.signals.input);
-    }
-
-    pub fn signal_hook(&self) {
-        set_raw_event(self.signals.hook);
-    }
-
-    pub fn signal_shutdown(&self) {
-        set_raw_event(self.signals.shutdown);
-    }
-
-    pub fn notify_ui(&self) {
-        self.post_ui_message(WM_APP_STATE_CHANGED);
-    }
-
-    pub fn notify_bind_changed(&self) {
-        self.post_ui_message(WM_APP_BIND_CHANGED);
-    }
-
-    fn post_ui_message(&self, message: u32) {
-        let hwnd = self.ui_hwnd.load(Ordering::Acquire);
-        if hwnd != 0 {
-            unsafe {
-                PostMessageW(hwnd as HWND, message, 0, 0);
+    pub fn push_command(&self, command: Command) -> Result<(), PushError> {
+        {
+            let mut queue = lock(&self.commands);
+            if queue.len() >= COMMAND_CAPACITY {
+                return Err(PushError::Full);
             }
+            let seq = self.next_seq();
+            queue.push_back(Request { seq, command });
+        }
+        if self.control.set() {
+            Ok(())
+        } else {
+            Err(PushError::Signal)
         }
     }
-}
 
-#[inline]
-pub fn as_handle(raw: usize) -> HANDLE {
-    raw as HANDLE
-}
-
-fn create_auto_reset_event() -> Result<usize, u32> {
-    let handle = unsafe { CreateEventW(null(), 0, 0, null()) };
-    if handle.is_null() {
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(handle as usize)
+    pub fn drain_commands(&self, out: &mut Vec<Request>) {
+        out.extend(lock(&self.commands).drain(..));
     }
-}
 
-fn close_raw(raw: usize) {
-    if raw != 0 {
-        unsafe {
-            CloseHandle(as_handle(raw));
+    pub fn on_physical(&self, vk: u8, down: bool, point: Option<(i32, i32)>) {
+        if down && u32::from(vk) == self.emergency_vk.load(Ordering::Acquire) {
+            self.request_stop();
+        }
+        if !self.mask_contains(vk) {
+            return;
+        }
+        let seq = self.next_seq();
+        if !self.ring.push(RawEvent {
+            seq,
+            vk,
+            down,
+            point,
+        }) {
+            self.overflow.store(true, Ordering::Release);
+            self.request_stop();
+            return;
+        }
+        if !self.input.set() {
+            self.wake_failed.store(true, Ordering::Release);
+            self.request_stop();
         }
     }
-}
 
-fn set_raw_event(raw: usize) {
-    if raw != 0 {
-        unsafe {
-            SetEvent(as_handle(raw));
+    pub fn set_mask(&self, mask: &KeyMask, emergency_vk: u8) {
+        for (slot, word) in self.mask.iter().zip(mask.words()) {
+            slot.store(word, Ordering::Release);
         }
+        self.emergency_vk
+            .store(u32::from(emergency_vk), Ordering::Release);
+    }
+
+    fn mask_contains(&self, vk: u8) -> bool {
+        self.mask[usize::from(vk >> 6)].load(Ordering::Acquire) & (1 << (vk & 63)) != 0
+    }
+
+    pub fn take_overflow(&self) -> bool {
+        self.overflow.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn wake_failed(&self) -> bool {
+        self.wake_failed.load(Ordering::Acquire)
+    }
+
+    pub fn set_hook_failure(&self, error: u32) {
+        self.hook_failure.store(u64::from(error), Ordering::Release);
+        self.request_stop();
+    }
+
+    pub fn hook_failure(&self) -> Option<u32> {
+        match self.hook_failure.load(Ordering::Acquire) {
+            NO_HOOK_FAILURE => None,
+            error => Some(error as u32),
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        *lock(&self.snapshot)
+    }
+
+    pub fn publish_snapshot(&self, snapshot: Snapshot) -> bool {
+        *lock(&self.snapshot) = snapshot;
+        self.notify_ui()
+    }
+
+    pub fn set_ui_window(&self, hwnd: HWND) {
+        self.ui_hwnd.store(hwnd as usize, Ordering::Release);
+        if !hwnd.is_null() {
+            self.ui_notify_posted.store(false, Ordering::Release);
+            self.notify_ui();
+        }
+    }
+
+    pub fn set_ui_thread(&self, thread_id: u32) {
+        self.ui_thread_id.store(thread_id, Ordering::Release);
+    }
+
+    pub fn ui_thread(&self) -> u32 {
+        self.ui_thread_id.load(Ordering::Acquire)
+    }
+
+    pub fn acknowledge_ui_notification(&self) {
+        self.ui_notify_posted.store(false, Ordering::Release);
+    }
+
+    fn notify_ui(&self) -> bool {
+        let hwnd = self.ui_hwnd.load(Ordering::Acquire);
+        if hwnd == 0 || self.ui_notify_posted.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        let posted = unsafe { PostMessageW(hwnd as HWND, WM_APP_STATE_CHANGED, 0, 0) != 0 };
+        if !posted {
+            self.ui_notify_posted.store(false, Ordering::Release);
+        }
+        posted
     }
 }
 
-#[cfg(debug_assertions)]
-pub fn debug_log(message: &str) {
-    eprintln!("[autoclicker] {message}");
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(not(debug_assertions))]
-pub fn debug_log(_message: &str) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Input;
+
+    fn shared_with_mask(vks: &[u8], emergency: u8) -> Shared {
+        let shared = Shared::new().unwrap();
+        let mut mask = KeyMask::default();
+        for vk in vks {
+            mask.insert(*vk);
+        }
+        shared.set_mask(&mask, emergency);
+        shared
+    }
+
+    #[test]
+    fn irrelevant_inputs_are_not_forwarded() {
+        let shared = shared_with_mask(&[0x56], 0x7B);
+        shared.on_physical(0x41, true, None);
+        assert_eq!(shared.ring.pop(), None);
+        shared.on_physical(0x56, true, None);
+        let event = shared.ring.pop().unwrap();
+        assert_eq!((event.vk, event.down), (0x56, true));
+        assert_eq!(shared.stop_seq(), 0);
+    }
+
+    #[test]
+    fn emergency_latches_stop_even_when_not_in_mask() {
+        let shared = shared_with_mask(&[], Input::KEY_F12.vk());
+        shared.on_physical(Input::KEY_F12.vk(), true, None);
+        assert!(shared.stop_seq() > 0);
+        assert_eq!(shared.ring.pop(), None);
+        let before = shared.stop_seq();
+        shared.on_physical(Input::KEY_F12.vk(), false, None);
+        assert_eq!(shared.stop_seq(), before);
+    }
+
+    #[test]
+    fn full_ring_sets_overflow_and_stop_newer_than_events() {
+        let shared = shared_with_mask(&[0x20], 0x7B);
+        for _ in 0..crate::queue::RING_CAPACITY {
+            shared.on_physical(0x20, true, None);
+        }
+        assert!(!shared.take_overflow());
+        assert_eq!(shared.stop_seq(), 0);
+        shared.on_physical(0x20, false, None);
+        assert!(shared.take_overflow());
+        assert!(!shared.take_overflow());
+        let mut last = 0;
+        while let Some(event) = shared.ring.pop() {
+            last = event.seq;
+        }
+        assert!(shared.stop_seq() > last);
+    }
+
+    #[test]
+    fn command_queue_is_bounded_and_sequenced() {
+        let shared = Shared::new().unwrap();
+        for _ in 0..COMMAND_CAPACITY {
+            shared.push_command(Command::Enable).unwrap();
+        }
+        assert_eq!(shared.push_command(Command::Enable), Err(PushError::Full));
+        let mut drained = Vec::new();
+        shared.drain_commands(&mut drained);
+        assert_eq!(drained.len(), COMMAND_CAPACITY);
+        assert!(drained.windows(2).all(|w| w[0].seq < w[1].seq));
+        assert!(shared.request_stop());
+        assert!(shared.stop_seq() > drained.last().unwrap().seq);
+    }
+}

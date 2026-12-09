@@ -27,7 +27,11 @@ jobs:
 
       - name: Format
         shell: pwsh
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: Check
+        shell: pwsh
+        run: cargo check --target x86_64-pc-windows-msvc --all-targets --locked
 
       - name: Clippy
         shell: pwsh
@@ -35,7 +39,7 @@ jobs:
 
       - name: Tests
         shell: pwsh
-        run: cargo test --target x86_64-pc-windows-msvc --locked
+        run: cargo test --target x86_64-pc-windows-msvc --all-targets --locked
 
       - name: Release build
         shell: pwsh
